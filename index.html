@@ -89,6 +89,31 @@
             background: #000;
         }
 
+        .sound-item.queued {
+            background: #ff8c00;
+        }
+
+        .sound-item.queued .label,
+        .sound-item.queued .remove-btn,
+        .queue-pos {
+            color: #000;
+        }
+
+        .sound-item.queued .remove-btn {
+            border-color: #000;
+        }
+
+        /* --- Queue position, shown when several sounds wait --- */
+        .queue-pos {
+            position: absolute;
+            top: 8px;
+            left: 10px;
+            font-size: 14px;
+            font-weight: 700;
+            z-index: 2;
+            pointer-events: none;
+        }
+
         /* --- Pulse circle --- */
         .pulse-circle {
             position: absolute;
@@ -168,50 +193,167 @@
     <div id="soundGrid" class="sound-grid"></div>
 
     <script>
+        const CROSSFADE = 0.15;  // seconds two sounds overlap
+        const SILENCE = 0.003;   // quieter than this at the edges counts as silence
+
         const fileInput = document.getElementById('fileInput');
         const soundGrid = document.getElementById('soundGrid');
 
-        let currentAudio = null;
-        let currentItem = null;
-        let animId = null;
+        // Keep sound on when the iPhone silent switch is on
+        if (navigator.audioSession) navigator.audioSession.type = 'playback';
 
         const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const master = audioCtx.createGain();
+        master.connect(audioCtx.destination);
+
+        let current = null;  // voice being heard
+        let next = null;     // voice for queue[0], already scheduled
+        let queue = [];      // tiles waiting, in tap order
 
         /* ---------------- Helpers ---------------- */
         function addPressHighlight(el) {
             ['touchstart', 'mousedown'].forEach(evt => el.addEventListener(evt, () => el.classList.add('active')));
-            ['touchend', 'mouseup', 'mouseleave'].forEach(evt => el.addEventListener(evt, () => el.classList.remove('active')));
+            ['touchend', 'touchcancel', 'mouseup', 'mouseleave'].forEach(evt => el.addEventListener(evt, () => el.classList.remove('active')));
         }
 
-        function stopCurrent() {
-            if (!currentAudio) return;
-
-            currentAudio.pause();
-            try { currentAudio.currentTime = 0; } catch { }
-            // Force buffer flush on iOS/Safari
-            try { currentAudio.load(); } catch { }
-            cancelAnimationFrame(animId); (animId);
-
-            if (currentItem) {
-                currentItem.classList.remove('playing');
-                currentItem.querySelector('.pulse-circle').style.display = 'none';
+        // Find where the sound really starts and ends, so silent edges leave no gap
+        function audibleRange(buffer) {
+            let first = buffer.length, last = -1;
+            for (let c = 0; c < buffer.numberOfChannels; c++) {
+                const d = buffer.getChannelData(c);
+                let i = 0;
+                while (i < first && Math.abs(d[i]) < SILENCE) i++;
+                first = Math.min(first, i);
+                let j = d.length - 1;
+                while (j > last && Math.abs(d[j]) < SILENCE) j--;
+                last = Math.max(last, j);
             }
-
-            currentAudio = null;
-            currentItem = null;
+            if (last < first) return { offset: 0, duration: buffer.duration };
+            return { offset: first / buffer.sampleRate, duration: (last - first + 1) / buffer.sampleRate };
         }
+
+        // Equal-power curves keep the loudness steady during the crossfade
+        const fadeInCurve = Float32Array.from({ length: 64 }, (_, i) => Math.sin(i / 63 * Math.PI / 2));
+        const fadeOutCurve = Float32Array.from(fadeInCurve).reverse();
+
+        /* ---------------- Playback ---------------- */
+        function startVoice(tile, at, fade) {
+            const src = audioCtx.createBufferSource();
+            const fadeIn = audioCtx.createGain();
+            const fadeOut = audioCtx.createGain();
+            const analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 512;
+            src.buffer = tile.buffer;
+            src.connect(fadeIn).connect(fadeOut).connect(analyser).connect(master);
+            if (fade > 0) fadeIn.gain.setValueCurveAtTime(fadeInCurve, at, fade);
+            src.start(at, tile.offset, tile.duration);
+            return { tile, src, fadeOut, analyser, start: at, end: at + tile.duration };
+        }
+
+        // Line up the first queued sound against the end of the current one
+        function scheduleNext() {
+            if (next) {
+                next.src.stop();
+                next = null;
+            }
+            if (!current) return;
+            current.fadeOut.gain.cancelScheduledValues(0);
+            if (!queue.length) return;
+
+            const tile = queue[0];
+            const now = audioCtx.currentTime;
+            const wanted = Math.min(CROSSFADE, tile.duration / 3, current.tile.duration / 3);
+            const at = Math.max(now, current.end - wanted);
+            const fade = Math.max(0, current.end - at);
+            if (fade > 0) current.fadeOut.gain.setValueCurveAtTime(fadeOutCurve, at, fade);
+            next = startVoice(tile, at, fade);
+        }
+
+        // Follow the audio clock: hand over to the next sound, or finish
+        function update() {
+            const now = audioCtx.currentTime;
+            if (next && now >= next.start) {
+                current = next;
+                next = null;
+                queue.shift();
+                scheduleNext();
+                render();
+            } else if (current && !next && now >= current.end) {
+                current = null;
+                render();
+            }
+        }
+        setInterval(update, 25);
+
+        // End the current sound now, going straight to the queued one if there is one
+        function stopCurrent() {
+            const fade = Math.min(CROSSFADE, Math.max(0, current.end - audioCtx.currentTime));
+            const old = current;
+            old.end = audioCtx.currentTime + fade;
+            if (queue.length) {
+                scheduleNext();
+            } else {
+                if (fade > 0) old.fadeOut.gain.setValueCurveAtTime(fadeOutCurve, audioCtx.currentTime, fade);
+                current = null;
+            }
+            old.src.stop(old.end);
+        }
+
+        function unqueue(tile) {
+            const wasFirst = queue[0] === tile;
+            queue = queue.filter(t => t !== tile);
+            if (wasFirst) scheduleNext();
+        }
+
+        function render() {
+            for (const item of soundGrid.children) {
+                const tile = item.tile;
+                const pos = queue.indexOf(tile);
+                const playing = !!current && current.tile === tile;
+                item.classList.toggle('playing', playing);
+                item.classList.toggle('queued', pos >= 0);
+                tile.circle.style.display = playing ? 'block' : 'none';
+                tile.queuePos.textContent = pos >= 0 && queue.length > 1 ? pos + 1 : '';
+            }
+        }
+
+        async function tap(tile) {
+            if (audioCtx.state !== 'running') audioCtx.resume();
+            if (!tile.buffer) await tile.ready;
+            if (!tile.buffer || !tile.item.isConnected) return;
+
+            update();
+            if (current && current.tile === tile) {
+                stopCurrent();
+            } else if (queue.includes(tile)) {
+                unqueue(tile);
+            } else if (current) {
+                queue.push(tile);
+                if (queue.length === 1) scheduleNext();
+            } else {
+                current = startVoice(tile, audioCtx.currentTime, 0);
+            }
+            render();
+        }
+
+        /* ---------------- Pulse ---------------- */
+        const data = new Uint8Array(256);
+        let smoothScale = 1;
+        function pulse() {
+            if (current) {
+                current.analyser.getByteTimeDomainData(data);
+                let sum = 0;
+                for (let v of data) sum += Math.abs(v - 128);
+                const target = 1 + (sum / data.length) / 200;  // calmer movement
+                smoothScale += (target - smoothScale) * 0.1;    // low-pass filter
+                current.tile.circle.style.transform = `translate(-50%, -50%) scale(${smoothScale})`;
+            }
+            requestAnimationFrame(pulse);
+        }
+        requestAnimationFrame(pulse);
 
         /* ---------------- Create button ---------------- */
-        function makeButton(url, label) {
-            /* --- Audio setup --- */
-            const audio = new Audio(url);
-            const track = audioCtx.createMediaElementSource(audio);
-            const analyser = audioCtx.createAnalyser();
-            track.connect(analyser).connect(audioCtx.destination);
-            analyser.fftSize = 512;
-            const data = new Uint8Array(analyser.frequencyBinCount);
-
-            /* --- DOM --- */
+        function makeButton(getData, label) {
             const item = document.createElement('div');
             item.className = 'sound-item';
             addPressHighlight(item);
@@ -219,6 +361,10 @@
             const circle = document.createElement('div');
             circle.className = 'pulse-circle';
             item.appendChild(circle);
+
+            const queuePos = document.createElement('span');
+            queuePos.className = 'queue-pos';
+            item.appendChild(queuePos);
 
             const content = document.createElement('div');
             content.className = 'content';
@@ -230,74 +376,50 @@
 
             const rm = document.createElement('button');
             rm.className = 'remove-btn';
-            rm.textContent = '×';
+            rm.textContent = '\u00d7';
             addPressHighlight(rm);
             item.appendChild(rm);
 
+            const tile = { item, circle, queuePos, buffer: null };
+            item.tile = tile;
             soundGrid.appendChild(item);
 
-            /* --- Pulse --- */
-            let smoothScale = 1;
-            function pulse() {
-                analyser.getByteTimeDomainData(data);
-                let sum = 0;
-                for (let v of data) sum += Math.abs(v - 128);
-                const target = 1 + (sum / data.length) / 200;  // calmer movement
-                smoothScale += (target - smoothScale) * 0.1;    // low‑pass filter
-                circle.style.transform = `translate(-50%, -50%) scale(${smoothScale})`;
-                animId = requestAnimationFrame(pulse);
-            }
+            // Decode up front so a tap plays instantly
+            tile.ready = getData()
+                .then(bytes => audioCtx.decodeAudioData(bytes))
+                .then(buffer => Object.assign(tile, audibleRange(buffer), { buffer }))
+                .catch(() => { span.textContent += ' (failed to load)'; });
 
-            /* --- Remove --- */
             rm.addEventListener('click', e => {
                 e.stopPropagation();
-                if (currentAudio === audio) stopCurrent();
-                soundGrid.removeChild(item);
+                update();
+                if (queue.includes(tile)) unqueue(tile);
+                if (current && current.tile === tile) stopCurrent();
+                item.remove();
+                render();
             });
 
-            /* --- Play / Toggle --- */
-            item.addEventListener('click', () => {
-                if (audioCtx.state === 'suspended') audioCtx.resume();
-
-                // Same tile → toggle
-                if (currentAudio === audio) {
-                    if (!audio.paused) {
-                        stopCurrent();
-                    } else {
-                        audio.play();
-                        item.classList.add('playing');
-                        circle.style.display = 'block';
-                        animId = requestAnimationFrame(pulse);
-                        currentAudio = audio;
-                        currentItem = item;
-                    }
-                    return;
-                }
-
-                // New tile
-                stopCurrent();
-                audio.currentTime = 0;
-                audio.play();
-                item.classList.add('playing');
-                circle.style.display = 'block';
-                animId = requestAnimationFrame(pulse);
-                currentAudio = audio;
-                currentItem = item;
-            });
+            item.addEventListener('click', () => tap(tile));
         }
 
         /* ---------------- Init ---------------- */
+        async function fetchSound(url) {
+            const res = await fetch(url);
+            if (!res.ok) throw new Error(`${res.status} ${url}`);
+            return res.arrayBuffer();
+        }
+
         // Public sounds
         fetch('sounds.json')
             .then(res => res.ok ? res.json() : [])
-            .then(list => list.forEach(name => makeButton(`sounds/${name}`, name)))
+            .then(list => list.forEach(name => makeButton(() => fetchSound(`sounds/${encodeURIComponent(name)}`), name)))
             .catch(() => { });
 
         // Uploads
         fileInput.addEventListener('change', e => {
             Array.from(e.target.files)
                 .filter(f => f.type === 'audio/wav')
-                .forEach(f => makeButton(URL.createObjectURL(f), f.name));
+                .forEach(f => makeButton(() => f.arrayBuffer(), f.name));
             e.target.value = '';
         });
     </script>
