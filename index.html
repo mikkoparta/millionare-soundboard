@@ -202,9 +202,17 @@
         // Keep sound on when the iPhone silent switch is on
         if (navigator.audioSession) navigator.audioSession.type = 'playback';
 
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        const master = audioCtx.createGain();
-        master.connect(audioCtx.destination);
+        const STALL_MS = 500;    // audio clock frozen this long counts as stalled
+
+        let audioCtx, master, clockSeen, clockMovedAt;
+        function createAudio() {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            master = audioCtx.createGain();
+            master.connect(audioCtx.destination);
+            clockSeen = audioCtx.currentTime;
+            clockMovedAt = performance.now();
+        }
+        createAudio();
 
         let current = null;  // voice being heard
         let next = null;     // voice for queue[0], already scheduled
@@ -246,6 +254,7 @@
             src.buffer = tile.buffer;
             src.connect(fadeIn).connect(fadeOut).connect(analyser).connect(master);
             if (fade > 0) fadeIn.gain.setValueCurveAtTime(fadeInCurve, at, fade);
+            src.onended = () => [src, fadeIn, fadeOut, analyser].forEach(node => node.disconnect());
             src.start(at, tile.offset, tile.duration);
             return { tile, src, fadeOut, analyser, start: at, end: at + tile.duration };
         }
@@ -269,9 +278,29 @@
             next = startVoice(tile, at, fade);
         }
 
+        // Phones and browsers can freeze the audio engine (calls, other apps, screen lock).
+        // Call on every tap: start the engine, or replace it if it has stalled.
+        function wakeAudio() {
+            update();
+            if (performance.now() - clockMovedAt > STALL_MS) {
+                if (audioCtx.currentTime > 0 || current) {
+                    audioCtx.close().catch(() => { });
+                    current = next = null;
+                    queue = [];
+                    createAudio();
+                }
+                clockMovedAt = performance.now();
+            }
+            if (audioCtx.state !== 'running') audioCtx.resume().catch(() => { });
+        }
+
         // Follow the audio clock: hand over to the next sound, or finish
         function update() {
             const now = audioCtx.currentTime;
+            if (now !== clockSeen) {
+                clockSeen = now;
+                clockMovedAt = performance.now();
+            }
             if (next && now >= next.start) {
                 current = next;
                 next = null;
@@ -318,7 +347,7 @@
         }
 
         async function tap(tile) {
-            if (audioCtx.state !== 'running') audioCtx.resume();
+            wakeAudio();
             if (!tile.buffer) await tile.ready;
             if (!tile.buffer || !tile.item.isConnected) return;
 
